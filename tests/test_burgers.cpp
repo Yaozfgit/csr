@@ -3,6 +3,12 @@
 #include <csr/linalg.hpp>
 #include <csr/csr_matrix.hpp>
 #include <cmath>
+#include <algorithm>
+#include <vector>
+
+static std::size_t icell(double x, double h) {
+    return static_cast<std::size_t>(x / h - 0.5);
+}
 
 std::vector<double> run_burgers(int n, double eps, double nu,
                                 double t_final) {
@@ -62,58 +68,156 @@ TEST(BurgersTest, SelfConvergence) {
     EXPECT_LT(err, 1e-6);
 }
 
+TEST(BurgersRarefaction, EntropySolution) {
+    const int n = 200;
+    Grid1D g(n);
+    const double h  = g.h();
+    const double nu = 0.0;                 // 纯双曲：扩散关掉，隔离测试对象
+    BurgersSolver solver(g, nu);
 
-/*
-TEST(BurgersTest, SelfConvergence) {
-    const double eps = 1e-3, nu = 0.1, t_final = 0.1;
-    double err_prev = 0.0;
+    // 初值：u_L=0, u_R=1，间断在 x0=0.5
+    std::vector<double> u(g.n_interior());
+    for (std::size_t i = 0; i < u.size(); ++i)
+        u[i] = ((i + 0.5) * h < 0.5) ? 0.0 : 1.0;
 
-    for (int n : {50, 100, 200}) {        
-        auto u_c  = run_burgers(n,     eps, nu, t_final);   // 粗
-        auto u_f  = run_burgers(2*n,   eps, nu, t_final);   // 细
-
-        double err = 0.0;
-        for (std::size_t i = 0; i < u_c.size(); ++i) {
-            double uf = 0.5 * (u_f[2*i] + u_f[2*i+1]);     // 平均对齐到粗格心
-            err = std::max(err, std::abs(u_c[i] - uf));
-        }
-
-        std::cout << "n=" << n << " self_err=" << err;
-        if (err_prev > 0.0)
-            std::cout << " order=" << std::log(err_prev / err) / std::log(2.0);
-        std::cout << "\n";
-
-        if (err_prev > 0.0)
-            EXPECT_GE(std::log(err_prev / err) / std::log(2.0), 1.8);
-        err_prev = err;
+    // 推进到 t=0.2；max|u|=1，CFL=0.4
+    const double t_final = 0.2, dt = 0.4 * h;
+    for (double t = 0.0; t < t_final;) {
+        double s = std::min(dt, t_final - t);
+        u = solver.step(u, s);
+        t += s;
     }
+
+    // ---- 指纹断言：先中间量 ----
+    // 扇形右边缘外 (x=0.85) 应为 u_R=1
+    EXPECT_NEAR(u[icell(0.85, h)], 1.0, 0.05)
+        << "右平台没到 1：通量符号/时间推进可疑，打印 t 和几个 u 值排查";
+    // 扇形左边缘外 (x=0.35) 应为 u_L=0
+    EXPECT_NEAR(u[icell(0.35, h)], 0.0, 0.05)
+        << "左状态被污染：疑似膨胀激波（违反熵条件）";
+    // 单调非降
+    for (std::size_t i = 0; i + 1 < u.size(); ++i)
+        ASSERT_LE(u[i], u[i + 1] + 1e-12) << "非单调 at i=" << i;
+
+    // ---- L1 误差：精确解 u = clamp((x-0.5)/t, 0, 1) ----
+    double l1 = 0.0;
+    for (std::size_t i = 0; i < u.size(); ++i) {
+        double x  = (i + 0.5) * h;
+        double ue = std::clamp((x - 0.5) / t_final, 0.0, 1.0);
+        l1 += std::abs(u[i] - ue);
+    }
+    l1 *= h;
+    EXPECT_LT(l1, 3.0 * h) << "l1/h = " << l1 / h;
 }
 
-TEST(BurgersTest, DiffusionConvergence) {
-    const double eps = 1e-3, nu = 0.1, t_final = 0.1;
-    double err_prev = 0.0, h_prev = 0.0;
+TEST(BurgersShock, SpeedMatchesRH) {
+    const int n = 200;
+    Grid1D g(n);
+    const double h = g.h();
+    BurgersSolver solver(g, 0.0);
 
-    for (int n : {50, 100}) {
-        Grid1D g(n);
-        BurgersSolver s(g, nu);
-        const double dt = 0.1*g.h()*g.h();
-        std::vector<double> xs = g.interior_points();
-        std::vector<double> u;
-        for (double x : xs) u.push_back(eps * std::sin(M_PI * x));
-        for (double t = 0.0; t < t_final; t += dt) u = s.step(u, dt);
+    // 初值：u_L=1, u_R=0，间断在 x0=0.5
+    std::vector<double> u(g.n_interior());
+    for (std::size_t i = 0; i < u.size(); ++i)
+        u[i] = ((i + 0.5) * h < 0.5) ? 1.0 : 0.0;
 
-        const double decay = std::exp(-nu * M_PI * M_PI * t_final);
-        double err = 0.0;
+    const double t_final = 0.2, dt = 0.4 * h;
+    for (double t = 0.0; t < t_final;) {
+        double s = std::min(dt, t_final - t);
+        u = solver.step(u, s);
+        t += s;
+    }
+
+    // 指纹1：找间断位置（第一个 u<0.5 的单元中心）
+    std::size_t i_star = u.size();
+    for (std::size_t i = 0; i < u.size(); ++i)
+        if (u[i] < 0.5) { i_star = i; break; }
+    ASSERT_LT(i_star, u.size()) << "全程 >=0.5：解没推进，查通量符号";
+    const double x_num = (i_star + 0.5) * h;
+
+    // RH：s=(u_L+u_R)/2=0.5 → x_exact = 0.5+0.5*0.2 = 0.6
+    EXPECT_NEAR(x_num, 0.6, 1.5 * h)
+        << "激波速度错：RH 或通量系数有误";
+
+    // 指纹2：两侧平台
+    EXPECT_NEAR(u[icell(0.2, h)], 1.0, 0.05);
+    EXPECT_NEAR(u[icell(0.9, h)], 0.0, 0.05);
+
+    // L1（精确解为阶跃 at 0.6）
+    double l1 = 0.0;
+    for (std::size_t i = 0; i < u.size(); ++i) {
+        double x  = (i + 0.5) * h;
+        double ue = (x < 0.6) ? 1.0 : 0.0;
+        l1 += std::abs(u[i] - ue);
+    }
+    EXPECT_LT(l1 * h, 3.0 * h) << "l1/h = " << l1;
+}
+// 细网格（步长 h_f，单元中心 (j+0.5)h_f）解线性插值到任意 x
+static double interp_ref(const std::vector<double>& uf, double hf, double x) {
+    double s = x / hf - 0.5;
+    auto j = static_cast<long long>(std::floor(s));
+    double w = s - j;
+    j = std::clamp<long long>(j, 0, static_cast<long long>(uf.size()) - 2);
+    return uf[j] * (1.0 - w) + uf[j + 1] * w;
+}
+
+static std::vector<double> run_burgers(int n, double t_final) {
+    Grid1D g(n);
+    BurgersSolver solver(g, 0.0);
+    std::vector<double> u(g.n_interior());
+    for (std::size_t i = 0; i < u.size(); ++i)
+        u[i] = std::sin(2.0 * M_PI * (i + 0.5) * g.h());
+    const double dt = 0.4 * g.h();
+    for (double t = 0.0; t < t_final;) {
+        double s = std::min(dt, t_final - t);
+        u = solver.step(u, s);
+        t += s;
+    }
+    return u;
+}
+
+// n 网格解与 2n 网格解在同一物理位置比较
+double run_error_pair(int n) {
+    Grid1D g(n), g2(2*n);
+    BurgersSolver s1(g, 0.0), s2(g2, 0.0);
+
+    auto make_init = [](const Grid1D& gg) {
+        std::vector<double> u(gg.n_interior());
         for (std::size_t i = 0; i < u.size(); ++i)
-            err = std::max(err, std::abs(u[i] - eps * decay * std::sin(M_PI * xs[i])));
+            u[i] = std::sin(2.0*M_PI*(i+0.5)*gg.h());
+        return u;
+    };
+    auto advance = [&](BurgersSolver& s, std::vector<double> u, double h) {
+        const double t_final = 0.05, dt = 0.4*h;   // 仍要小,防陡化
+        for (double t = 0.0; t < t_final;) {
+            double d = std::min(dt, t_final - t);
+            u = s.step(u, d);
+            t += d;
+        }
+        return u;
+    };
 
-        std::cout << "n=" << n << " err=" << err;
-        if (err_prev > 0.0)
-            std::cout << " order=" << std::log(err_prev / err) / std::log(2.0);
-        std::cout << "\n";
+    auto u_c = advance(s1, make_init(g),  g.h());
+    auto u_f = advance(s2, make_init(g2), g2.h());
 
-        if (err_prev > 0.0)
-            EXPECT_GE(std::log(err_prev / err) / std::log(2.0), 1.8);  // 断言二阶
-        err_prev = err; h_prev = g.h();    
+    // 粗网格单元中心处的细解（线性插值）
+    double err = 0;
+    for (std::size_t i = 0; i < u_c.size(); ++i) {
+        double x = (i + 0.5) * g.h();
+        double s = x / g2.h() - 0.5;
+        auto j = static_cast<long long>(std::floor(s));
+        double w = s - j;
+        j = std::clamp<long long>(j, 0, (long long)u_f.size() - 2);
+        double ue = u_f[j]*(1.0-w) + u_f[j+1]*w;
+        err += std::abs(u_c[i] - ue);
+    }
+    return err * g.h();
 }
-*/
+
+TEST(BurgersConvergence, FirstOrder) {
+    double e50  = run_error_pair(50);
+    double e100 = run_error_pair(100);
+    double order = std::log2(e50/e100);
+    std::cout << "observed order = " << order << "\n";
+    EXPECT_NEAR(order, 1.0, 0.35);
+}

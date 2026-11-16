@@ -24,14 +24,15 @@ std::vector<double> BurgersSolver::convection_rhs(const std::vector<double>& u) 
     std::vector<double> rhs(n_, 0.0);
     // ghost：齐次边界 u=0 处 u_ghost = -u0（和 Poisson 首行同一套外推）
     auto face_flux = [&](double ul, double ur) {
-        return (ul >= 0) ? 0.5*ul*ul : 0.5*ur*ur;   // 迎风
+        return (ul >= 0) ? 0.5*ul*ul : 0.5*ur*ur;   // 迎风Godunov
     };
     for (std::size_t i = 0; i < n_; ++i) {
-        double ul = (i == 0)   ? 0.0 : u[i-1];  // 左格心（边界处通量为 u=0 → 0.5*0*0=0）
-        double ur = (i == n_-1)? 0.0 : u[i+1];
+        // ghost: outflow 零梯度外推，让波自由离开计算域
+        double u_left_ghost  = (i == 0)    ? u[0]     : u[i-1];
+        double u_right_ghost = (i == n_-1) ? u[n_-1]  : u[i+1];
         // 界面 i+1/2 由 u[i] 和 u[i+1] 决定；边界界面通量恒为 0（齐次 Dirichlet）
-        double F_right = (i == n_-1) ? 0.0 : face_flux(u[i], u[i+1]);
-        double F_left  = (i == 0)    ? 0.0 : face_flux(u[i-1], u[i]);
+        double F_right = face_flux(u[i], u_right_ghost);
+        double F_left  = face_flux(u_left_ghost, u[i]);
         rhs[i] = -(F_right - F_left) / h;
     }
     return rhs;
@@ -50,7 +51,7 @@ std::vector<double> BurgersSolver::step(const std::vector<double>& u, double dt)
 
     const std::size_t n = u.size();
 
-    for (int i = 0; i < n; ++i) {
+    for (std::size_t i = 0; i < n; ++i) {
         if (i == 0 || i == n - 1) {
         diag[i] = 1.0 + 3.0 * r;   // 边界行：复刻原 CSR 的边界离散
         } else {

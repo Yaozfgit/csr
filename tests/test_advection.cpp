@@ -60,7 +60,6 @@ TEST(AdvectionTest, FullPeriodReturn) {
     for (int s = 0; s < nsteps; ++s) adv.step(dt);
 
     const auto& u = adv.solution();
-
     //质量守恒（周期域，质量必须纹丝不动）
     // 精确解回到初始状态；Rusanov 有耗散，波形会变钝但**峰值位置不变**
     double m0 = 0.0, m1 = 0.0;
@@ -74,17 +73,7 @@ TEST(AdvectionTest, FullPeriodReturn) {
         den += u[i];
     }
     const double center = num / den;        // 波的质心，期望 0.5
-    EXPECT_NEAR(center, 0.5, 3.0 / 200.0);
-    /*
-    std::size_t imax = 0;
-    for (std::size_t i = 0; i<u.size(); ++i)
-        if (u[i] > u[imax]) imax = i;
-    EXPECT_NEAR(static_cast<double>(imax)/200.0, 0.5, 3.0 /200.0);
-
-    //耗散：峰值低于1.0（物理，没有问题）
-    EXPECT_LT(u[imax], 1.0);
-    EXPECT_GT(u[imax], 0.5);   
-    */ 
+    EXPECT_NEAR(center, 0.5, 3.0 / 200.0);    
 }
 
 // A3: CFL 违反 → 应该爆炸或被拒绝
